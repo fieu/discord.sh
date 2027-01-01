@@ -2,5 +2,5 @@
 .webhook
 *.swp
 
-send.sh
+.tools
 .idea

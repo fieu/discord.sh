@@ -27,7 +27,8 @@
 - [Usage](#usage)
 - [Options](#options)
 - [Tips](#tips)
-- - [Proper character escaping](#proper-character-escaping)
+- - [Special characters](#special-characters)
+- [Security](#security)
 - [Contributing](#contributing)
 - [License](#license)
 
@@ -40,9 +41,8 @@
 ### Dependencies
 
 - [bash][bash] (GNU Bourne-Again SHell)
-- [bats][bats] (tests)
 - [curl][curl] (http requests)
-- [jq][jq] (JSON parsing)
+- [jq][jq] 1.6 or later (JSON building)
 - [base64][base64] (webhook avatar modification)
 - [file][file] (MIME type retrieval for webhook avatar modification)
 
@@ -55,10 +55,10 @@
 
    ```bash
    # Using curl
-   curl -o discord.sh https://github.com/fieu/discord.sh/releases/download/latest/discord.sh
+   curl -fL -o discord.sh https://github.com/fieu/discord.sh/releases/latest/download/discord.sh
 
    # Using wget
-   wget -O discord.sh https://github.com/fieu/discord.sh/releases/download/latest/discord.sh
+   wget -O discord.sh https://github.com/fieu/discord.sh/releases/latest/download/discord.sh
 
    # Make it executable
    chmod +x discord.sh
@@ -116,7 +116,7 @@ $ ./discord.sh \
   --timestamp
 ```
 
-__Sending a file (up to 8MB, per Discord limitations)__
+__Sending a file (the size limit is set by Discord)__
 
 _Note: per the Discord webhook API, posts cannot contain embeds **and** file attachments. Therefore, `discord.sh` will bail out when trying to build a message with embeds and files. The best practice is to send the message with embeds before sending a file._
 
@@ -160,7 +160,7 @@ $ cat logfile.txt | ./discord.sh --webhook-url="$WEBHOOK" --stdin --username "Lo
 
 ### • `--modify`
 > You can permanently change the username and avatar of the webhook.
-> The following options are valid: `--username` and `--modify`
+> The following options are valid: `--username` and `--avatar`
 
 > **Warning**
 > No other options may be passed, including those for sending messages.
@@ -258,73 +258,27 @@ $ ./discord.sh \
 ![](https://i.imgur.com/T5EhvyB.png)
 
 ## Tips
-### Proper character escaping
-If you want to show the output of a file or `stdin` via [discord.sh][discord.sh], and your file includes special characters such as ``backticks (`)`` and `"`, then you can't simply `cat filename`. You will need to properly escape special characters.
+### Special characters
+Quotes, line breaks, backticks and so on need no escaping. To send the contents of a file as text, pipe it:
 
-One of the easiest methods to output properly escaped text from a file is to use `jq`, `cut`, and `rev`
-
-#### Prerequisites
-* [jq][jq] - Character escaping
-* [cut][cut] - Cut characters from string (part of [coreutils][coreutils], included by default on most systems)
-* [rev][rev] - Reversing of characters (part of [util-linux][util-linux], included by default on most systems)
-
-
-#### Usage (contents of file)
-1. Simply pass `filename` to the following command to escape the file contents to `stdout`:
 ```bash
-jq -Rs . <filename | cut -c 2- | rev | cut -c 2- | rev
-```
----
-#### Usage (contents of `stdin`)
-1. Simply pipe `stdin` to the beginning of the following command to escape the contents to `stdout`:
-```bash
-cat `filename` | jq -Rs . | cut -c 2- | rev | cut -c 2- | rev
-```
----
-2. Assuming `filename` or `stdin` contains the following contents when viewed in an editor such as `vim` or `nano`:
-```
-    ```php
-    <?php echo "Hello, world!" ?>
-    ```
-
-    :smile:
-
-    Bobs your uncle. !@#$%^&*()_}{":?><,./;'[]-=
-```
-3. If you ran the command, the output would be:
-```
-```php\n<?php echo \"Hello, world!\" ?>\n```\n\n:smile:\n\nBobs your uncle. !@#$%^&*()_}{\":?><,./;'[]-=\n
-```
-4. In order to use it in [discord.sh][discord.sh], all we have to do is pass that command within a [subshell](https://en.wikipedia.org/wiki/Child_process).
----
-5. Usage (contents of file)
-```bash
-./discord.sh --webhook-url "$WEBHOOK_URL" --text "$(jq -Rs . <filename | cut -c 2- | rev | cut -c 2- | rev)"
-```
----
-5. Usage (contents of `stdin`)
-```bash
-./discord.sh --webhook-url "$WEBHOOK_URL" --text "$(cat filename | jq -Rs . | cut -c 2- | rev | cut -c 2- | rev)"
-```
-5. Result:
-
-![Screenshot](https://i.imgur.com/VZH5Xsj.png)
-
-#### Usage (contents of stdin)
-Simply pass `filename` to the following command to escape the file to `stdout`:
-```bash
-jq -Rs . <filename | cut -c 2- | rev | cut -c 2- | rev
+$ ./discord.sh --webhook-url="$WEBHOOK" --stdin <filename
 ```
 
+JSON escape sequences (`\n`, `\t`, `\"`, `\\`, `\u00e9`...) are decoded, so `--text "one\ntwo"` sends two lines. Any other backslash is sent as is. To send a literal `\n`, write `\\n`: this matters for text such as the Windows path `C:\new`.
 
-#### Explanation
-`jq` takes the file in as `stdin` then escapes it. We then pipe it to cut to remove the first 2 "indexes" meaning the first character which is a `"` that `jq` adds. We then pip that into `rev` to reverse the text as a whole, then pipe that into `cut` to remove the first 2 "indexes" or first (last) character which is once again a `"` that `jq` adds. Finally we re-reverse the text back to the standard order. The command will output to `stdout`
+## Security
 
+Anyone who has the webhook URL can post to your channel. `discord.sh` refuses to send it over plain HTTP (except to `localhost`), never prints it, and does not pass it in `curl`'s arguments. On a shared machine, give it through `$DISCORD_WEBHOOK` or a `.webhook` file (`chmod 600 .webhook`) rather than `--webhook-url`, as the arguments of `discord.sh` itself are visible to other users.
+
+Text you send can still mention people (`@everyone`). Keep that in mind when sending text you do not control.
+
+Errors and warnings are printed to stderr, and the exit code is non-zero whenever Discord did not accept the request.
 
 ## Contributing
 Pull requests are welcome. For major changes, please open an issue first to discuss what you would like to change.
 
-Please make sure to update tests as appropriate.
+Please make sure to update tests as appropriate. `make` runs ShellCheck and the [Bats][bats] tests, and downloads both tools into `.tools/`. The tests need Python 3 and run against a local stand-in for Discord: no webhook is needed.
 
 ## License
 [GPL-3.0](https://www.gnu.org/licenses/gpl-3.0.en.html)
@@ -336,14 +290,10 @@ Made with 💖 by [ChaoticWeg][weg] & [fieu][fieu] || Documentation and design b
 <!-- Programs -->
 [slack]: https://github.com/rockymadden/slack-cli/
 [discord.sh]: https://github.com/fieu/discord.sh
-[curl]: https://curl.haxx.se/
+[curl]: https://curl.se/
 [bash]: https://www.gnu.org/software/bash/
 [bats]: https://github.com/bats-core/bats-core
-[jq]: https://stedolan.github.io/jq/
-[rev]: https://linux.die.net/man/1/rev
-[cut]: https://linux.die.net/man/1/cut
-[coreutils]: https://www.gnu.org/software/coreutils/coreutils.html
-[util-linux]: https://en.wikipedia.org/wiki/Util-linux
+[jq]: https://jqlang.org/
 [base64]: https://wiki.openssl.org/index.php/Command_Line_Utilities#Base64_Encoding_Strings
 [file]: https://github.com/file/file
 <!-- Documentation -->

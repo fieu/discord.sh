@@ -16,30 +16,16 @@
 # You should have received a copy of the GNU General Public License
 # along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-shopt -s lastpipe   # avoid subshell weirdness hopefully
-shopt -so pipefail  # hopefully correctly get $? in substitution
+set -uo pipefail
 
-# check for jq
+die() {
+    local code="$1"; shift
+    echo "fatal: $*" >&2
+    exit "${code}"
+}
 
-jq --version >/dev/null 2>&1
-jq_ok=$?
-
-[[ "$jq_ok" -eq 127 ]] && \
-    echo "fatal: jq not installed" && exit 2
-[[ "$jq_ok" -ne 0 ]] && \
-    echo "fatal: unknown error in jq" && exit 2
-
-# jq exists and runs ok
-
-# check for curl
-curl --version >/dev/null 2>&1
-curl_ok=$?
-
-[[ "$curl_ok" -eq 127 ]] && \
-    echo "fatal: curl not installed" && exit 2
-# curl exists and runs ok
-
-get_ts() { date -u -Iseconds; };
+command -v jq >/dev/null 2>&1 || die 2 "jq not installed"
+command -v curl >/dev/null 2>&1 || die 2 "curl not installed"
 
 thisdir="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 webhook_file="${thisdir}/.webhook"
@@ -61,7 +47,7 @@ File options:
 Identity options:
   --username <name>              Set username to <name>
   --avatar <url>                 Set avatar to image located at <url>
-  --modify                       Modify webhook (pass with avatar/username permanantly update webhook)
+  --modify                       Modify webhook (pass with avatar/username permanently update webhook)
 
 Embedded content options:
   Main:
@@ -70,7 +56,7 @@ Embedded content options:
     --url <url>                  URL of content
     --color <color>              Set color of bar on left border of embed
       Syntax of <color>:
-        Option 1: 0x<hexadecimal number> (Example: --color 0xFFFFF)
+        Option 1: 0x<hexadecimal number> (Example: --color 0xFFFFFF)
         Option 2: <decimal number> (Example: --color 16777215)
     --thumbnail <url>            Set thumbnail to image located at <url>
 
@@ -85,7 +71,7 @@ Embedded content options:
     --image-width <number>         Set image width to <number> pixels
 
   Fields:
-    --field <name,value,inline>  Add field to embed
+    --field <name;value;inline>  Add field to embed
         Example: --field \"CPU;95%;false\"
         Example: --field \"Hostname;localhost\"
         Types:
@@ -99,414 +85,321 @@ Embedded content options:
     --timestamp                    Display timestamp"
 
 # HELP TEXT PLEASE
-[[ "$#" -eq 0 ]] && echo "$help_text" && exit 0
-[[ "${1}" == "help" ]] && echo "$help_text" && exit 0
+[[ "$#" -eq 0 || "${1}" == "help" ]] && echo "$help_text" && exit 0
+
+# Initialise every option, so that none can be inherited from the environment.
+webhook_url='' text='' username='' avatar_url='' file_path=''
+is_dry='' is_tts='' modify='' use_stdin='' embedding='' has_file=''
+embed_title='' embed_description='' embed_url='' embed_color='' embed_timestamp=''
+embed_authorname='' embed_authorurl='' embed_authoricon='' embed_thumbnail=''
+embed_imageurl='' embed_imageheight='' embed_imagewidth=''
+embed_footertext='' embed_footericon=''
+fields=()   # flat list: name, value, inline, name, value, inline...
+
+tmp_file=''
+trap '[[ -z "${tmp_file}" ]] || rm -f -- "${tmp_file}"' EXIT
 
 ##
-# add field to stack
+# add field to stack, from "name;value[;inline]"
 ##
 add_field() {
-    local _name
-    local _value
-    local _inline
-    fields="${fields:=}"
+    local _name _value _inline _rest
 
-    # don't add if not embedding
-    [[ -z "${embedding}" ]] && exit;
-    [[ "${embedding}" -ne 1 ]] && exit;
+    [[ "${1}" == *';'* ]] || die 1 "illegal field '${1}' (expected name;value[;inline])"
 
-    _name="$(echo "$1" | cut -d';' -f1)"
-    _value="$(echo "$1" | cut -d';' -f2)"
-    _inline="$(echo "$1" | cut -d';' -f3)"
+    _name="${1%%;*}"
+    _rest="${1#*;};;"
+    _value="${_rest%%;*}"
+    _rest="${_rest#*;}"
+    _inline="${_rest%%;*}"
     _inline="${_inline:-true}"
 
-    fields="${fields}{\"name\": \"${_name}\", \"value\": \"${_value}\", \"inline\": ${_inline}},"
-}
+    [[ "${_inline}" == "true" || "${_inline}" == "false" ]] || \
+        die 1 "illegal inline value '${_inline}' in field (expected true or false)"
 
-build_fields() {
-    echo ", \"fields\": [${fields::-1} ]"
-}
-
-print_version() {
-    echo "discord.sh version v2.0.0-dev"
-    exit 0
+    fields+=("${_name}" "${_value}" "${_inline}")
 }
 
 # gather arguments
 while (( "$#" )); do
-    case "${1}"  in
-	--help) echo "$help_text" && exit 0;;
-	-h) echo "$help_text" && exit 0;;
+    arg="${1}"; shift
 
-        --dry-run) is_dry=1; shift;;
-        --tts) is_tts=1; shift;;
-        --version) print_version;;
+    # options without a value
+    case "${arg}" in
+        --help|-h) echo "$help_text"; exit 0;;
+        --version) echo "discord.sh version v2.1.0-dev"; exit 0;;
+        --dry-run) is_dry=1; continue;;
+        --tts) is_tts=1; continue;;
+        --modify) modify=1; continue;;
+        --stdin) use_stdin=1; continue;;
+        --timestamp) embed_timestamp=1; continue;;
+    esac
 
-        --webhook-url=*) webhook_url=${1/--webhook-url=/''}; shift;;
-        --webhook-url*) webhook_url=${2}; shift; shift;;
+    # options with a value, given as either --name=value or --name value
+    name="${arg%%=*}"
+    case "${name}" in
+        --webhook-url|--username|--avatar|--avatar-url|--text|--file) ;;
+        --title|--description|--url|--color|--thumbnail|--field) embedding=1;;
+        --author|--author-url|--author-icon) embedding=1;;
+        --image|--image-height|--image-width) embedding=1;;
+        --footer|--footer-icon) embedding=1;;
+        *) die 1 "unknown argument '${arg}'";;
+    esac
 
-        --modify*) modify=1; shift;;
+    if [[ "${arg}" == *=* ]]; then
+        value="${arg#*=}"
+    else
+        (( "$#" )) || die 1 "missing value for '${name}'"
+        value="${1}"; shift
+    fi
 
-        --username=*) username=${1/--username=/''}; shift;;
-        --username*) username=${2}; shift; shift;;
-
-        --avatar=*) avatar_url=${1/--avatar=/''}; shift;;
-        --avatar*) avatar_url=${2}; shift; shift;;
-
-        --text=*) text=${1/--text=/''}; shift;;
-        --text*) text=${2}; shift; shift;;
-
-        --stdin) text="$(< /dev/stdin)"; shift;;
-        --stdin*) text="$(< /dev/stdin)"; shift;;
-
-        # embed goodies
-        --title=*) embed_title=${1/--title=/''}; embedding=1; shift;;
-        --title*) embed_title=${2}; embedding=1; shift; shift;;
-
-        --description=*) embed_description=${1/--description=/''}; embedding=1; shift;;
-        --description*) embed_description=${2}; embedding=1; shift; shift;;
-
-        --url=*) embed_url=${1/--url=/''}; embedding=1; shift;;
-        --url*) embed_url=${2}; embedding=1; shift; shift;;
-
-        --color=*) embed_color=${1/--color=/''}; embedding=1; shift;;
-        --color*) embed_color=${2}; embedding=1; shift; shift;;
-
-        --timestamp*) embed_timestamp=1; shift;;
-
-        # embed author
-        --author-url=*) embed_authorurl=${1/--author-url=/''}; embedding=1; shift;;
-        --author-url*) embed_authorurl=${2}; embedding=1; shift; shift;;
-
-        --author-icon=*) embed_authoricon=${1/--author-icon=/''}; embedding=1; shift;;
-        --author-icon*) embed_authoricon=${2}; embedding=1; shift; shift;;
-
-        --author=*) embed_authorname=${1/--author=/''}; embedding=1; shift;;
-        --author*) embed_authorname=${2}; embedding=1; shift; shift;;
-
-        # thumbnail
-        --thumbnail=*) embed_thumbnail=${1/--thumbnail=/''}; embedding=1; shift;;
-        --thumbnail*) embed_thumbnail=${2}; embedding=1; shift; shift;;
-
-        # image
-        --image-height=*) embed_imageheight=${1/--image-height=/''}; embedding=1; shift;;
-        --image-height*) embed_imageheight=${2}; embedding=1; shift; shift;;
-
-        --image-width=*) embed_imagewidth=${1/--image-width=/''}; embedding=1; shift;;
-        --image-width*) embed_imagewidth=${2}; embedding=1; shift; shift;;
-
-        --image=*) embed_imageurl=${1/--image=/''}; embedding=1; shift;;
-        --image*) embed_imageurl=${2}; embedding=1; shift; shift;;
-
-        # fields
-        --field=*) add_field "${1/--field=/''}"; embedding=1; shift;;
-        --field*) add_field "${2}"; embedding=1; shift; shift;;
-
-        # footer
-        --footer-icon=*) embed_footericon=${1/--footer-icon=/''}; embedding=1; shift;;
-        --footer-icon*) embed_footericon=${2}; embedding=1; shift; shift;;
-
-        --footer=*) embed_footertext=${1/--footer=/''}; embedding=1; shift;;
-        --footer*) embed_footertext=${2}; embedding=1; shift; shift;;
-
-        # file
-        --file=*) file_path=${1/--file=/''}; has_file=1; shift;;
-        --file*) file_path=${2}; has_file=1; shift; shift;;
-
-        # unknown argument. bail out
-
-        *) echo "fatal: unknown argument '${1}'"; exit 1;;
-
+    case "${name}" in
+        --webhook-url) webhook_url="${value}";;
+        --username) username="${value}";;
+        --avatar|--avatar-url) avatar_url="${value}";;
+        --text) text="${value}";;
+        --file) file_path="${value}"; has_file=1;;
+        --title) embed_title="${value}";;
+        --description) embed_description="${value}";;
+        --url) embed_url="${value}";;
+        --color) embed_color="${value}";;
+        --thumbnail) embed_thumbnail="${value}";;
+        --field) add_field "${value}";;
+        --author) embed_authorname="${value}";;
+        --author-url) embed_authorurl="${value}";;
+        --author-icon) embed_authoricon="${value}";;
+        --image) embed_imageurl="${value}";;
+        --image-height) embed_imageheight="${value}";;
+        --image-width) embed_imagewidth="${value}";;
+        --footer) embed_footertext="${value}";;
+        --footer-icon) embed_footericon="${value}";;
     esac
 done
 
 # files must be standalone
-[[ -n "${embedding}" ]] && [[ -n "${has_file}" ]] && \
-    echo "fatal: files must be sent on their own without embeds (i.e. flags such as description, color, footer, etc.)" && \
-    exit 3
+[[ -n "${embedding}" && -n "${has_file}" ]] && \
+    die 3 "files must be sent on their own without embeds (i.e. flags such as description, color, footer, etc.)"
+
+# modifying the webhook does not send a message
+[[ -n "${modify}" && -n "${text}${use_stdin}${is_tts}${embedding}${embed_timestamp}${has_file}" ]] && \
+    die 1 "--modify only accepts --username and --avatar"
+
+# stdin wins over --text
+[[ -n "${use_stdin}" ]] && text="$(cat)"
 
 # set webhook url (if none exists after argument handling)
-[[ -z ${webhook_url} ]] && [[ -n "${DISCORD_WEBHOOK}" ]] && webhook_url=${DISCORD_WEBHOOK}
-[[ -z ${webhook_url} ]] && [[ -r "${webhook_file}" ]] && [[ -f "${webhook_file}" ]] && webhook_url=$(cat "${webhook_file}")
+[[ -z "${webhook_url}" ]] && webhook_url="${DISCORD_WEBHOOK:-}"
+[[ -z "${webhook_url}" && -f "${webhook_file}" && -r "${webhook_file}" ]] && webhook_url="$(<"${webhook_file}")"
+
+# tolerate stray whitespace around it, such as the CR of a file edited on Windows
+webhook_url="${webhook_url#"${webhook_url%%[![:space:]]*}"}"
+webhook_url="${webhook_url%"${webhook_url##*[![:space:]]}"}"
 
 # no webhook could be found. bail out
-[[ -z ${webhook_url} ]] && echo "fatal: no --webhook-url passed or no .webhook file to read from" && exit 1;
+[[ -z "${webhook_url}" ]] && die 1 "no --webhook-url passed or no .webhook file to read from"
 
-
-enforce_limits() {
-    # title <= 256
-    [[ -n "${embed_title}" ]] && [[ "${#embed_title}" -gt 256 ]] && \
-        embed_title="${embed_title::256}" && \
-        echo "warning: embed title limited to ${#embed_title} characters"
-
-    # description <= 2048
-    [[ -n "${embed_description}" ]] && [[ "${#embed_description}" -gt 2048 ]] && \
-        embed_description="${embed_description::2048}" && \
-        echo "warning: embed description limited to ${#embed_description} characters"
-
-    # footer.text <= 2048
-    [[ -n "${embed_footertext}" ]] && [[ "${#embed_footertext}" -gt 2048 ]] && \
-        embed_footertext="${embed_footertext::2048}" && \
-        echo "warning: embed footer text limited to ${#embed_footertext} characters"
-
-    # author.name <= 256
-    [[ -n "${embed_authorname}" ]] && [[ "${#embed_authorname}" -gt 256 ]] && \
-        embed_authorname="${embed_authorname::256}" && \
-        echo "warning: embed author name limited to ${#embed_authorname} characters"
-}
+# The URL holds the webhook's secret token: never send it in clear text, except to this machine.
+# Do not print the URL either, as the output may end up in logs.
+https_re='^https://[^"\\[:space:]]+$'
+local_re='^http://(localhost|127\.0\.0\.1|\[::1\])(:[0-9]+)?/[^"\\[:space:]]*$'
+[[ "${webhook_url}" =~ ${https_re} || "${webhook_url}" =~ ${local_re} ]] || \
+    die 3 "malformed webhook URL (expected https://...)"
 
 ##
-# build embed author object
+# download an image and print it as a data URI
 ##
-build_author() {
-    # don't build if not embedding
-    [[ -z "${embedding}" ]] && exit;
-    [[ "${embedding}" -ne 1 ]] && exit;
-
-    [[ -n "${embed_authorname}" ]] && local _name=", \"name\": \"${embed_authorname}\""
-    [[ -n "${embed_authorurl}" ]] && local _url=", \"url\": \"${embed_authorurl}\""
-    [[ -n "${embed_authoricon}" ]] && local _icon=", \"icon_url\": \"${embed_authoricon}\""
-
-    echo ", \"author\": { \"_\": \"_\"${_name}${_url}${_icon} }"
-}
-
-
-##
-# build thumbnail object
-##
-build_thumbnail() {
-    # don't build if not embedding
-    [[ -z "${embedding}" ]] && exit;
-    [[ "${embedding}" -ne 1 ]] && exit;
-
-    [[ -n "${embed_thumbnail}" ]] && local _url="\"url\": \"${embed_thumbnail}\""
-
-    echo ", \"thumbnail\": { ${_url} }"
-}
-
-
-##
-# build footer object
-##
-build_footer() {
-    # don't build if not embedding
-    [[ -z "${embedding}" ]] && exit;
-    [[ "${embedding}" -ne 1 ]] && exit;
-
-    [[ -n "${embed_footertext}" ]] && local _text=", \"text\": \"${embed_footertext}\""
-    [[ -n "${embed_footericon}" ]] && local _icon=", \"icon_url\": \"${embed_footericon}\""
-
-    echo ", \"footer\": { \"_\":\"_\"${_text}${_icon} }"
-}
-
-
-##
-# build image object
-##
-build_image() {
-    # don't build if not embedding
-    [[ -z "${embedding}" ]] && exit;
-    [[ "${embedding}" -ne 1 ]] && exit;
-
-    [[ -n "${embed_imageurl}" ]] && local _iurl=", \"url\": \"${embed_imageurl}\""
-    [[ -n "${embed_imageheight}" ]] && local _height=", \"height\": ${embed_imageheight}"
-    [[ -n "${embed_imagewidth}" ]] && local _width=", \"width\": ${embed_imagewidth}"
-
-    echo ", \"image\": { \"_\": \"_\"${_iurl}${_height}${_width} }"
-}
-
-##
-# build an embed object
-##
-build_embed() {
-    local _ts
-    local _author
-    local _thumb
-    local _image
-    local _footer
-    local _fields
-
-    # should we embed? if not, bail out without error
-    [[ -z "${embedding}" ]] && exit;
-    [[ "${embedding}" -ne 1 ]] && exit;
-
-    [[ -n "${embed_title}" ]] && local _title=", \"title\": \"${embed_title}\""
-    [[ -n "${embed_description}" ]] && local _desc=", \"description\": \"${embed_description}\""
-    [[ -n "${embed_url}" ]] && local _eurl=", \"url\": \"${embed_url}\""
-    [[ -n "${embed_color}" ]] && local _color=", \"color\": ${embed_color}"
-    [[ -n "${embed_timestamp}" ]] && [[ "${embed_timestamp}" -eq 1 ]] && _ts=", \"timestamp\": \"$(get_ts)\""
-
-    _author="$(build_author)"
-    _thumb="$(build_thumbnail)"
-    _image="$(build_image)"
-    _fields="$(build_fields)"
-    _footer="$(build_footer)"
-
-    echo ", \"embeds\": [{ \"_\": \"_\"${_title}${_desc}${_eurl}${_color}${_ts}${_author}${_thumb}${_image}${_fields}${_footer} }]"
-}
-
 convert_image_url_to_base64() {
-    local _image
-    local _image_type
-    local _image_base64
+    local _type
 
-    # save image to temp file
-    _image="$(mktemp)"
-    curl -s "${1}" > "${_image}"
+    command -v file >/dev/null 2>&1 || die 2 "file not installed"
 
-    # get image type
-    _image_type="$(file -b --mime-type "${_image}")"
+    # only http(s): curl would otherwise happily read file:///etc/passwd
+    curl -s --proto '=http,https' --connect-timeout 10 --max-time 60 \
+        --max-filesize 5000000 --fail --output "${tmp_file}" --url "${1}" || \
+        die 1 "could not download avatar (curl exited with code $?)"
 
-    # convert to base64
-    _image_base64=$(<"$_image" base64)
+    _type="$(file -b --mime-type "${tmp_file}")"
+    [[ "${_type}" == image/* ]] || die 1 "avatar is not an image (${_type})"
 
-    # remove temp file
-    rm "${_image}"
-
-    # output
-    echo "data:${_image_type};base64,${_image_base64}"
+    echo "data:${_type};base64,$(base64 <"${tmp_file}" | tr -d '\r\n')"
 }
 
+# Builds the payload from NUL-separated values, ended by a dot. Prints the payload on the first line,
+# then warnings, if any.
+# shellcheck disable=SC2016  # these are jq variables
+build_program='
+    # split, but keeping a last empty part, which jq 1.6 drops
+    def parts($separator): . + "x" | split($separator) | .[:-1] + [.[-1][:-1]];
 
+    # Values may hold JSON escape sequences (\n, \", \u00e9...), which are decoded. Anything that is
+    # not a valid sequence is taken literally, so a value can never break out of its string.
+    def unescape:
+        parts("\\\\")
+        | map(. as $raw
+            | parts("\\\"") | join("\"") | parts("\"") | join("\\\"")
+            | try ("\"" + . + "\"" | fromjson) catch $raw)
+        | join("\\");
+    def opt($key; $value): if $value == "" then {} else {($key): $value} end;
+    def num($key; $value): if $value == "" then {} else {($key): ($value | tonumber)} end;
+    def obj($key; $value): if $value == {} then {} else {($key): $value} end;
+    def warn($what; $value; $max):
+        if ($value | length) > $max then "warning: embed \($what) limited to \($max) characters"
+        else empty end;
+
+    split("\u0000")[:-1]
+    | .[0:5] as [$modify, $tts, $avatar_data, $embedding, $timestamp]
+    | .[5:8] as [$color, $height, $width]
+    | (.[8:] | map(unescape)) as $s
+    | $s[0:3] as [$text, $username, $avatar]
+    | $s[3:6] as [$title, $description, $url]
+    | $s[6:9] as [$author, $author_url, $author_icon]
+    | $s[9:13] as [$thumbnail, $image, $footer, $footer_icon]
+    | $s[13:] as $f
+
+    | ({}
+        | if $tts != "" then .tts = true else . end
+        | . + opt("content"; $text)
+        | if $modify != ""
+          then . + opt("name"; $username) + opt("avatar"; $avatar_data)
+          else . + opt("username"; $username) + opt("avatar_url"; $avatar) end
+      ) as $message
+
+    | (if $embedding == "" then {} else
+        opt("title"; $title[:256])
+        + opt("description"; $description[:4096])
+        + opt("url"; $url)
+        + num("color"; $color)
+        + (if $timestamp != "" then {timestamp: (now | todate)} else {} end)
+        + obj("author"; opt("name"; $author[:256]) + opt("url"; $author_url)
+            + opt("icon_url"; $author_icon))
+        + obj("thumbnail"; opt("url"; $thumbnail))
+        + obj("image"; opt("url"; $image) + num("height"; $height) + num("width"; $width))
+        + (if ($f | length) == 0 then {} else
+            {fields: [range(0; $f | length; 3) as $i
+                | {name: $f[$i], value: $f[$i + 1], inline: ($f[$i + 2] == "true")}]} end)
+        + obj("footer"; opt("text"; $footer[:2048]) + opt("icon_url"; $footer_icon))
+      end) as $embed
+
+    | ($message + (if $embed == {} then {} else {embeds: [$embed]} end) | tojson),
+      warn("title"; $title; 256),
+      warn("description"; $description; 4096),
+      warn("footer text"; $footer; 2048),
+      warn("author name"; $author; 256)
+'
+
+##
+# build the JSON payload into $payload
+##
 build() {
-    local _content
-    local _username
-    local _avatar
-    local _embed
+    local _avatar_data='' _number _out
 
     # need to have SOMETHING to build
-    [[ -z "${has_file}" ]] && \
-        [[ -z "${text}" ]] && \
-        [[ -z "${embed_title}" ]] && \
-        [[ -z "${embed_description}" ]] && \
-        [[ -z "${embed_imageurl}" ]] && \
-        [[ -z "${modify}" ]] && \
-        [[ -z "${username}" ]] && \
-        [[ -z "${avatar_url}" ]] && \
-            echo "fatal: nothing to build" && exit 1
-    
+    [[ -z "${has_file}${text}${modify}${username}${avatar_url}" && \
+        -z "${embed_title}${embed_description}${embed_imageurl}${embed_thumbnail}" && \
+        -z "${embed_authorname}${embed_footertext}" && "${#fields[@]}" -eq 0 ]] && \
+        die 1 "nothing to build"
+
     # if only specified modify but not username/avatar, exit with error
-    [[ -n "${modify}" ]] && \
-        [[ -z "${username}" ]] && \
-        [[ -z "${avatar_url}" ]] && \
-            echo "fatal: must pass --username or --avatar with --modify" && exit 1
-    # strip 0x prefix and convert hex to dec if necessary
-    [[ -n "${embed_color}" ]] && [[ "${embed_color}" =~ ^0x[0-9a-fA-F]+$ ]] && embed_color="$(( embed_color ))"
+    [[ -n "${modify}" && -z "${username}${avatar_url}" ]] && \
+        die 1 "must pass --username or --avatar with --modify"
 
-    # embed color must be an integer, if given
-    [[ -n "${embed_color}" ]] && ! [[ "${embed_color}" =~ ^[0-9]+$ ]] && \
-        echo "fatal: illegal color '${embed_color}'" && exit 1
+    # convert hex to dec if necessary
+    [[ "${embed_color}" =~ ^0x[0-9a-fA-F]{1,6}$ ]] && embed_color="$(( embed_color ))"
+    [[ "${embed_color}" =~ ^[0-9]*$ ]] || die 1 "illegal color '${embed_color}'"
 
-    # let's build, boys
-    [[ -n "${is_tts}" ]] && _tts=", \"tts\": true"
-    [[ -n "${text}" ]] && _content=", \"content\": \"${text}\""
-    # if we're modifying, change the username field to name
-    [[ -n "${username}" ]] && [[ -n "${modify}" ]] && _username=", \"name\": \"${username}\""
-    [[ -n "${username}" ]] && [[ -z "${modify}" ]] && _username=", \"username\": \"${username}\""
-    # if avatar_url is set and modify is set, change the avatar_url field to avatar and convert to base64
-    # if avatar_url is set and modify is not set, change the avatar_url field to avatar
-    [[ -n "${avatar_url}" ]] && [[ -n "${modify}" ]] && _avatar=", \"avatar\": \"$(convert_image_url_to_base64 "${avatar_url}")\""
-    [[ -n "${avatar_url}" ]] && [[ -z "${modify}" ]] && _avatar=", \"avatar_url\": \"${avatar_url}\""
+    for _number in "${embed_imageheight}" "${embed_imagewidth}"; do
+        [[ "${_number}" =~ ^[0-9]*$ ]] || die 1 "illegal image size '${_number}'"
+    done
 
-    [[ -n "${embedding}" ]] && _embed="$(build_embed)"
+    if [[ -n "${modify}" && -n "${avatar_url}" ]]; then
+        tmp_file="$(mktemp)" || die 1 "could not create a temporary file"
+        _avatar_data="$(convert_image_url_to_base64 "${avatar_url}")" || exit $?
+    fi
 
-    local _prefix="\"wait\": true${_tts}${_content}${_username}${_avatar}${_embed}"
+    # Values go through stdin: it has no size limit and is not visible in the process list.
+    # ${fields[@]+...} is for bash < 4.4, where an empty array counts as unset.
+    _out="$({ printf '%s\0' \
+        "${modify}" "${is_tts}" "${_avatar_data}" "${embedding}" "${embed_timestamp}" \
+        "${embed_color}" "${embed_imageheight}" "${embed_imagewidth}" \
+        "${text}" "${username}" "${avatar_url}" \
+        "${embed_title}" "${embed_description}" "${embed_url}" \
+        "${embed_authorname}" "${embed_authorurl}" "${embed_authoricon}" \
+        "${embed_thumbnail}" "${embed_imageurl}" "${embed_footertext}" "${embed_footericon}" \
+        ${fields[@]+"${fields[@]}"}; printf '.'; } | jq -Rrs "${build_program}")" || \
+        die 1 "could not build the message"
 
-    echo "{ ${_prefix}${_embed} }"
+    # not ${_out##*...}, which takes quadratic time in bash
+    payload="${_out%%$'\n'*}"
+    [[ "${#_out}" -gt "${#payload}" ]] && echo "${_out:$(( ${#payload} + 1 ))}" >&2
+    return 0
 }
 
 ##
-# send something to the text channel
+# print a double-quoted string, with backslashes and quotes escaped
 ##
-send()
-{
-    # gotta send something
-    [[ -z "${1}" ]] && echo "fatal: give me something to send" && exit 1;
+quote() {
+    local _s="${1//\\/\\\\}"
+    printf '"%s"' "${_s//\"/\\\"}"
+}
 
-    local _sendme="${1}"
+##
+# send a request, with any extra curl config lines given as arguments
+#
+# The config goes through stdin, as arguments (here the webhook token) are visible to every user of
+# the machine in the process list.
+##
+request() {
+    local _response _status _code _body
 
-    # dry run?
-    [[ -n "${is_dry}" ]] && [[ "${is_dry}" -ne 0 ]] && echo "${1}" && exit 0;
-
-    # If any arguments except for username, modify and avatar are specified (modify option required), then exit with an error
-    if [[ -n "${username}" ]] || [[ -n "${avatar_url}" ]] && [[ "${modify}" = 1 ]]; then
-        if [[ -n "${text}" ]] && [[ -n "${embed_title}" ]] && [[ -n "${embed_description}" ]] && [[ -n "${embed_url}" ]] && [[ -n "${embed_color}" ]] && [[ -n "${embed_timestamp}" ]] && [[ -n "${embed_authorurl}" ]] && [[ -n "${embed_authoricon}" ]] && [[ -n "${embed_authorname}" ]] && [[ -n "${embed_thumbnail}" ]] && [[ -n "${embed_imageheight}" ]] && [[ -n "${embed_imagewidth}" ]] && [[ -n "${embed_imageurl}" ]] && [[ -n "${embed_footertext}" ]] && [[ -n "${embed_footericon}" ]] && [[ -n "${fields}" ]] && [[ -n "${file_path}" ]]; then
-            echo "fatal: no arguments specified (except for username, modify and avatar)"; exit 1;
-        fi
-        _result=$(curl -H "Content-Type: application/json" -H "Expect: application/json" -X PATCH "${webhook_url}" -d "${_sendme}" 2>/dev/null)
-        send_ok=$?
-        [[ "${send_ok}" -ne 0 ]] && echo "fatal: curl failed with code ${send_ok}" && exit $send_ok
-        exit 0;
+    _response="$(printf '%s\n' "url = $(quote "${webhook_url}")" "$@" | \
+        curl -s --globoff --connect-timeout 10 --speed-limit 1 --speed-time 60 \
+            -H "Expect:" -w '\n%{http_code}' -K -)"
+    _status=$?
+    if [[ "${_status}" -ne 0 ]]; then
+        [[ -n "${has_file}" ]] && \
+            die "${_status}" "curl exited with code ${_status} when sending file \"${file_path}\""
+        die "${_status}" "curl failed with code ${_status}"
     fi
 
-    # make the POST request and parse the results
-    # results should be empty if there's no problem. otherwise, there should be code and message
-    local _result
+    _code="${_response: -3}"
+    _body="${_response%$'\n'*}"
+    [[ "${_code}" == 2?? ]] && return 0
 
-     _result=$(curl -H "Content-Type: application/json" -H "Expect: application/json" -X POST "${webhook_url}" -d "${_sendme}" 2>/dev/null)
-     send_ok=$?
-     [[ "${send_ok}" -ne 0 ]] && echo "fatal: curl failed with code ${send_ok}" && exit $send_ok
+    echo "error! HTTP ${_code} ${_body}" >&2
+    [[ -z "${modify}" ]] && echo "attempted to send: ${payload}" >&2
+    exit 1
+}
 
-     _result=$(echo "${_result}" | jq '.')
+payload=''
+build
 
-    # if we have a result, there was a problem. echo and exit.
-    [[ -n "${_result}" ]] && \
-        echo error! "${_result}" && \
-        echo attempted to send: "$(echo "${_sendme}" | jq '.')" && \
-        exit 1
-
+if [[ -n "${is_dry}" ]]; then
+    echo "${payload}"
+    [[ -n "${has_file}" ]] && echo "file=${file_path}"
     exit 0
-}
-
-##
-# send a file to the channel
-##
-send_file() {
-    # gotta have a file
-    [[ ( -z "${has_file}" ) || ( -z "${file_path}" ) ]] && echo "fatal: give me a file" && exit 4
-
-    local _json
-    if ! _json=$(build); then echo "${_json}"; exit 1; fi
-
-    # dry run
-    if [[ ( -n "${is_dry}" ) && ( "${is_dry}" -ne 0 ) ]]; then
-        echo "${_json}" | jq '.'
-        echo "file=${file_path}"
-        exit 0
-    fi
-
-    [[ -n "${is_dry}" ]] && [[ "${is_dry}" -ne 0 ]] && \
-        echo "${_json}" && exit 0
-
-    # send with correct Content-Type and url-encoded data
-    curl -i \
-        -H "Expect: application/json" \
-        -F "file=@${file_path}" \
-        -F "payload_json=${_json}" \
-        "${webhook_url}" >/dev/null 2>&1
-
-    # error checking 
-
-    sent_ok=$?
-    [[ "${sent_ok}" -eq 0 ]] && exit 0
-
-    echo "fatal: curl exited with code ${sent_ok} when sending file \"${file_path}\""
-}
-
-
-## enforce discord API limits
-enforce_limits
-
-## no file? build and send normally
-if ! [[ "${has_file}" -eq 1 ]]; then
-    if target=$(build); then
-        send "${target}"
-    else
-        echo "${target}"
-        exit 1
-    fi
 fi
 
+json_header='header = "Content-Type: application/json"'
 
-## has file. send as such
-send_file
+if [[ -n "${has_file}" ]]; then
+    # stdin is taken by curl's config, so keep "--file -" working through a temporary file
+    upload_path="${file_path}"
+    upload_name=''
+    if [[ "${file_path}" == "-" ]]; then
+        tmp_file="$(mktemp)" || die 1 "could not create a temporary file"
+        cat >"${tmp_file}"
+        upload_path="${tmp_file}"
+        upload_name=';filename="-"'
+    fi
+    [[ -r "${upload_path}" && ! -d "${upload_path}" ]] || die 26 "cannot read file \"${file_path}\""
+    [[ "${upload_path}" == *$'\n'* ]] && die 26 "file names with line breaks are not supported"
+
+    # The path is quoted for curl's form syntax, where ";" and "," are special, then for its config.
+    # form-string takes the payload literally.
+    request "form = $(quote "file=@$(quote "${upload_path}")${upload_name}")" \
+        "form-string = $(quote "payload_json=${payload}")"
+elif [[ -n "${modify}" ]]; then
+    request 'request = "PATCH"' "${json_header}" "data-raw = $(quote "${payload}")"
+else
+    request "${json_header}" "data-raw = $(quote "${payload}")"
+fi
