@@ -185,7 +185,10 @@ done
     die 1 "--modify only accepts --username and --avatar"
 
 # stdin wins over --text
-[[ -n "${use_stdin}" ]] && text="$(cat)"
+if [[ -n "${use_stdin}" ]]; then
+    [[ "${file_path}" == "-" ]] && die 1 "--stdin and --file - cannot both read stdin"
+    text="$(cat)" || die 1 "could not read stdin"
+fi
 
 # set webhook url (if none exists after argument handling)
 [[ -z "${webhook_url}" ]] && webhook_url="${DISCORD_WEBHOOK:-}"
@@ -233,11 +236,17 @@ build_program='
 
     # Values may hold JSON escape sequences (\n, \", \u00e9...), which are decoded. Anything that is
     # not a valid sequence is taken literally, so a value can never break out of its string.
+    def is_escape:
+        (.[0:1] as $c | ["/", "b", "f", "n", "r", "t"] | index([$c]) != null)
+        or (.[0:1] == "u" and (.[1:5] | ascii_downcase | explode
+            | length == 4 and all(.[]; (. >= 48 and . <= 57) or (. >= 97 and . <= 102))));
     def unescape:
         parts("\\\\")
-        | map(. as $raw
-            | parts("\\\"") | join("\"") | parts("\"") | join("\\\"")
-            | try ("\"" + . + "\"" | fromjson) catch $raw)
+        | map(parts("\\\"") | join("\"")
+            | parts("\\")
+            | (.[:1] | map(tojson[1:-1]))
+                + (.[1:] | map((if is_escape then "\\" else "\\\\" end) + tojson[1:-1]))
+            | "\"" + add + "\"" | fromjson)
         | join("\\");
     def opt($key; $value): if $value == "" then {} else {($key): $value} end;
     def num($key; $value): if $value == "" then {} else {($key): ($value | tonumber)} end;
@@ -345,14 +354,18 @@ quote() {
 ##
 # send a request, with any extra curl config lines given as arguments
 #
+# --no-location and --no-insecure override ~/.curlrc, which is otherwise honoured (proxy, CA...).
 # The config goes through stdin, as arguments (here the webhook token) are visible to every user of
 # the machine in the process list.
 ##
 request() {
-    local _response _status _code _body
+    local _response _status _code _body _proxy=''
 
-    _response="$(printf '%s\n' "url = $(quote "${webhook_url}")" "$@" | \
-        curl -s --globoff --connect-timeout 10 --speed-limit 1 --speed-time 60 \
+    # a proxy would get a local URL, token included, in clear text
+    [[ "${webhook_url}" == http://* ]] && _proxy='noproxy = "*"'
+
+    _response="$(printf '%s\n' "url = $(quote "${webhook_url}")" "${_proxy}" "$@" | \
+        curl -s --globoff --no-location --no-insecure --connect-timeout 10 \
             -H "Expect:" -w '\n%{http_code}' -K -)"
     _status=$?
     if [[ "${_status}" -ne 0 ]]; then
@@ -379,7 +392,7 @@ if [[ -n "${is_dry}" ]]; then
     exit 0
 fi
 
-json_header='header = "Content-Type: application/json"'
+json_options=$'header = "Content-Type: application/json"\nmax-time = 60'
 
 if [[ -n "${has_file}" ]]; then
     # stdin is taken by curl's config, so keep "--file -" working through a temporary file
@@ -387,7 +400,7 @@ if [[ -n "${has_file}" ]]; then
     upload_name=''
     if [[ "${file_path}" == "-" ]]; then
         tmp_file="$(mktemp)" || die 1 "could not create a temporary file"
-        cat >"${tmp_file}"
+        cat >"${tmp_file}" || die 1 "could not read stdin"
         upload_path="${tmp_file}"
         upload_name=';filename="-"'
     fi
@@ -397,9 +410,10 @@ if [[ -n "${has_file}" ]]; then
     # The path is quoted for curl's form syntax, where ";" and "," are special, then for its config.
     # form-string takes the payload literally.
     request "form = $(quote "file=@$(quote "${upload_path}")${upload_name}")" \
-        "form-string = $(quote "payload_json=${payload}")"
+        "form-string = $(quote "payload_json=${payload}")" \
+        'speed-limit = 1' 'speed-time = 60'   # uploads may be long, but not stall
 elif [[ -n "${modify}" ]]; then
-    request 'request = "PATCH"' "${json_header}" "data-raw = $(quote "${payload}")"
+    request 'request = "PATCH"' "${json_options}" "data-raw = $(quote "${payload}")"
 else
-    request "${json_header}" "data-raw = $(quote "${payload}")"
+    request "${json_options}" "data-raw = $(quote "${payload}")"
 fi

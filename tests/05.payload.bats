@@ -32,6 +32,18 @@ load pre
     [ "$(sent '.embeds[0].title')" = '\u12' ]
 }
 
+@test "payload: valid and invalid escape sequences can be mixed" {
+    run bash discord.sh --text '\d+\n\u12 \ud83d\ude00 \"\x\"\\n'
+    [ "$status" -eq 0 ]
+    [ "$(sent .content)" = $'\\d+\n\\u12 \xf0\x9f\x98\x80 "\\x"\\n' ]
+}
+
+@test "payload: escape sequences are decoded next to raw line breaks" {
+    run bash discord.sh --text $'a\n\tb\\n\\"c\\"'
+    [ "$status" -eq 0 ]
+    [ "$(sent .content)" = $'a\n\tb\n"c"' ]
+}
+
 @test "payload: multi-line stdin with special characters" {
     printf 'a "quoted"\n\ttabbed & `ticked` $x ;type=text/html\n' >"$BATS_TEST_TMPDIR/in"
     run bash discord.sh --stdin --text ignored <"$BATS_TEST_TMPDIR/in"
@@ -144,6 +156,19 @@ load pre
     [ "$status" -eq 0 ]
 }
 
+@test "webhook: a local URL is not sent through a proxy" {
+    no_proxy='' NO_PROXY='' http_proxy="$MOCK_URL" run bash discord.sh --text t
+    [ "$status" -eq 0 ]
+    [ "$(<"$MOCK_DIR/path")" = "/api/webhooks/1/token" ]
+}
+
+@test "webhook: redirects are not followed, even if .curlrc asks to (should fail)" {
+    echo location >"$BATS_TEST_TMPDIR/.curlrc"
+    CURL_HOME="$BATS_TEST_TMPDIR" run bash discord.sh --text t --webhook-url "$MOCK_URL/redirect"
+    [ "$status" -eq 1 ]
+    [ "$(<"$MOCK_DIR/path")" = "/redirect" ]
+}
+
 # Files
 @test "file: content, name with special characters and message" {
     path="$BATS_TEST_TMPDIR/a;type=b,c d.txt"
@@ -160,6 +185,16 @@ load pre
     [ "$status" -eq 0 ]
     [ "$(<"$MOCK_DIR/file")" = "piped" ]
     [ "$(<"$MOCK_DIR/filename")" = "-" ]
+}
+
+@test "file: unreadable stdin, or stdin used twice (should fail)" {
+    run bash discord.sh --file - <"$BATS_TEST_TMPDIR"
+    [ "$status" -eq 1 ]
+    run bash discord.sh --stdin <"$BATS_TEST_TMPDIR"
+    [ "$status" -eq 1 ]
+    run bash discord.sh --file - --stdin <<<"piped"
+    [ "$status" -eq 1 ]
+    [ ! -e "$MOCK_DIR/payload" ]
 }
 
 @test "file: HTTP error (should fail)" {

@@ -41,6 +41,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
         (out / "method").write_text(self.command)
         (out / "path").write_text(self.path)
         (out / "payload").write_bytes(body)
+        if self.path.startswith("/redirect"):
+            self.send_response(307)
+            self.send_header("Location", "/api/webhooks/1/token")
+            self.send_header("Content-Length", "0")
+            return self.end_headers()
         if self.path.startswith("/invalid"):
             return self.reply(401, b'{"message": "Invalid Webhook Token", "code": 50027}')
         try:

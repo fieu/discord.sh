@@ -11,7 +11,7 @@ setup_file() {
     MOCK_URL="http://127.0.0.1:$(<"${MOCK_DIR}/port")" || return 1
     export MOCK_URL
     export DISCORD_WEBHOOK="${MOCK_URL}/api/webhooks/1/token"
-    export no_proxy="127.0.0.1"
+    export no_proxy="127.0.0.1${no_proxy:+,${no_proxy}}"
 }
 
 teardown_file() {
