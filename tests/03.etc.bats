@@ -28,20 +28,20 @@ load pre
 # Invalid file upload
 @test "etc: invalid file --gnu-style <> (should fail)" {
     run bash discord.sh --text="invalid file --gnu-style <>" --file invalid.file
-    [ "${lines[0]}" = "fatal: curl exited with code 26 when sending file \"invalid.file\"" ]
-    [ "$status" -eq 0 ]
+    [ "${lines[0]}" = "fatal: cannot read file \"invalid.file\"" ]
+    [ "$status" -eq 26 ]
 }
 
 @test "etc: invalid file --gnu-style=<> (should fail)" {
     run bash discord.sh --text="invalid file --gnu-style=<>" --file=invalid.file
-    [ "${lines[0]}" = "fatal: curl exited with code 26 when sending file \"invalid.file\"" ]
-    [ "$status" -eq 0 ]
+    [ "${lines[0]}" = "fatal: cannot read file \"invalid.file\"" ]
+    [ "$status" -eq 26 ]
 }
 
 @test "etc: invalid file --gnu-style varied (should fail)" {
     run bash discord.sh --text "invalid file --gnu-style=<>" --file=invalid.file
-    [ "${lines[0]}" = "fatal: curl exited with code 26 when sending file \"invalid.file\"" ]
-    [ "$status" -eq 0 ]
+    [ "${lines[0]}" = "fatal: cannot read file \"invalid.file\"" ]
+    [ "$status" -eq 26 ]
 }
 
 # Invalid payload (embed with file)

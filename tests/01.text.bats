@@ -53,14 +53,14 @@ load pre
 
 # Invalid/malformed webhooks
 @test "text: invalid webhook URL (should fail)" {
-    run bash discord.sh --text "how tf can you even see this?" --webhook-url "https://discordapp.com/api/webhooks/invalid/lol-no"
+    run bash discord.sh --text "how tf can you even see this?" --webhook-url "${MOCK_URL}/invalid/lol-no"
     [ "$status" -eq 1 ]
 }
 
 @test "text: malformed webhook URL (should fail)" {
     run bash discord.sh --text "lol" --webhook-url "lol not a webhook"
-    [ "${lines[0]}" = "fatal: curl failed with code 3" ] || [ "${lines[0]}" = "fatal: curl failed with code 6" ]
-    [ "$status" -eq 3 ] || [ "$status" -eq 6 ]
+    [ "${lines[0]}" = "fatal: malformed webhook URL (expected https://...)" ]
+    [ "$status" -eq 3 ]
 }
 
 # Test that text can be sent via pipe
@@ -68,4 +68,5 @@ load pre
  run bats_pipe echo "this text will be used" \| ./discord.sh --username "username test" --text="this text is ignored" --stdin
 
     [ "$status" -eq 0 ]
+    [ "$(sent .content)" = "this text will be used" ]
 }
