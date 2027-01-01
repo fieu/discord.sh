@@ -5,21 +5,18 @@ on:
   pull_request:
     branches: [master]
   workflow_dispatch:
+permissions:
+  contents: read
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7
-      - name: Install Bats
-        run: |
-          git clone https://github.com/bats-core/bats-core.git
-          cd bats-core
-          sudo ./install.sh /usr/local
-          cd .. && rm -rf bats-core
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Bats and ShellCheck versions are pinned in the Makefile
       - name: Run ShellCheck
-        uses: ludeeus/action-shellcheck@master
+        run: make lint
       - name: Run tests
-        env:
-          DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
-        run: |
-          make test
+        run: make test
